@@ -31,4 +31,7 @@ std::optional<Connection> ReadConnection(const std::filesystem::path& file);
 /// Reads the file, fills in what is missing (a new random token), writes it back.
 std::optional<Connection> PrepareConnection(const std::filesystem::path& file, std::string* error);
 
+/// Updates an existing connection without changing its token.
+bool SavePort(const std::filesystem::path& file, std::uint16_t port);
+
 } // namespace bzmcp

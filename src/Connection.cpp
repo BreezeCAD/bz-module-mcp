@@ -51,4 +51,28 @@ std::optional<Connection> PrepareConnection(const std::filesystem::path& file, s
     return c;
 }
 
+bool SavePort(const std::filesystem::path& file, std::uint16_t port) {
+    auto current = ReadConnection(file);
+    if (!current || current->token.size() < 16 || port == 0) return false;
+
+    current->port = port;
+    const nlohmann::json json = {{"url", current->Url()}, {"port", port}, {"token", current->token}};
+    auto temporary = file;
+    temporary += ".tmp-" + NewToken();
+    std::error_code error;
+    const auto permissions = std::filesystem::status(file, error).permissions();
+    if (error) return false;
+    std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+    if (!output) return false;
+    std::filesystem::permissions(temporary, permissions, error);
+    if (!error) output << json.dump(1, '\t');
+    output.close();
+    if (!error && output) {
+        std::filesystem::rename(temporary, file, error);
+        if (!error) return true;
+    }
+    std::filesystem::remove(temporary, error);
+    return false;
+}
+
 } // namespace bzmcp

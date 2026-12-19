@@ -114,7 +114,12 @@ TEST_CASE("MCP module: serves requests through the main thread and shuts down cl
     REQUIRE(module);
     REQUIRE(module->abi_version == BZ_MODULE_ABI_VERSION);
     REQUIRE(BZ_HAS(module, main_tick));
-    static const BzHostApi host = FakeHost();
+    static BzHostApi host = FakeHost();
+    host.struct_size = offsetof(BzHostApi, add_action);
+    host.show_settings_panel = [](const char*) -> int32_t {
+        FAIL_CHECK("The module called a field outside the host table");
+        return BZ_EFAIL;
+    };
     REQUIRE(module->init(&host) == BZ_OK);
 
     // Requests wait for the main thread: this test plays it, ticking when asked.
@@ -150,4 +155,60 @@ TEST_CASE("MCP package: the module, the bridge, module.json and README inside on
     CHECK(has("mcp/README.md"));
     CHECK(has("mcp/" + lib));
     CHECK(has("mcp/" + bridge));
+}
+
+TEST_CASE("MCP settings apply a valid port and preserve the token across reload") {
+    const fs::path root = fs::temp_directory_path() / "bz_mcp_module_settings";
+    fs::remove_all(root);
+    fs::create_directories(root / "mcp");
+    const auto file = root / "mcp" / "connection.json";
+    const std::string token = "fixture-token-for-settings";
+    std::ofstream(file) << Json{{"port", 47401}, {"token", token}};
+    const auto config = root.generic_u8string();
+    gConfigDir.assign(config.begin(), config.end());
+    const auto* module = LoadModule(BZ_MCP_MODULE);
+    REQUIRE(module);
+    static Json panel;
+    panel = Json();
+    auto host = FakeHost();
+    host.show_settings_panel = [](const char* json) -> int32_t {
+        panel = Json::parse(json);
+        return BZ_OK;
+    };
+    REQUIRE(module->init(&host) == BZ_OK);
+    struct Shutdown {
+        const BzModuleApi* module;
+        ~Shutdown() { module->shutdown(); }
+    } shutdown{module};
+    REQUIRE(BZ_HAS(module, on_panel_event));
+    REQUIRE(module->on_panel_event);
+    REQUIRE(panel.is_object());
+    CHECK(panel.dump().find(token) == std::string::npos);
+    CHECK(panel["items"][1]["value"] == 47401);
+
+    const auto apply = [&](const Json& port) {
+        const auto event = Json{{"panel", "settings"}, {"id", "apply"}, {"values", {{"port", port}}}}.dump();
+        module->on_panel_event(event.c_str());
+    };
+    const auto read = [&] {
+        std::ifstream stream(file);
+        return Json::parse(stream);
+    };
+    for (const auto& invalid : {Json(0), Json(65536), Json(47402.5)}) {
+        apply(invalid);
+        CHECK(read()["port"] == 47401);
+    }
+    apply(47402.0); // ImGui's numeric control submits a double.
+    const auto saved = read();
+    CHECK(saved["port"] == 47402);
+    CHECK(saved["token"] == token);
+    CHECK(saved["url"] == "http://127.0.0.1:47402/mcp");
+    CHECK(bzmcp::Socket::Connect(47401).IsOpen());
+    CHECK(panel.dump().find(token) == std::string::npos);
+    module->shutdown();
+    REQUIRE(module->init(&host) == BZ_OK);
+    CHECK(panel["items"][1]["value"] == 47402);
+    CHECK(bzmcp::Socket::Connect(47402).IsOpen());
+    module->shutdown();
+    fs::remove_all(root);
 }

@@ -16,6 +16,7 @@
 #include <nlohmann/json.hpp>
 
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <deque>
 #include <memory>
@@ -148,6 +149,53 @@ std::filesystem::path Utf8Path(const char* text) {
     return std::filesystem::path(std::u8string(s.begin(), s.end()));
 }
 
+std::uint16_t gActivePort{};
+std::uint16_t gConfiguredPort{};
+
+bool HasEmbeddedSettings() {
+    return gHost && BZ_HAS(gHost, show_settings_panel) && gHost->show_settings_panel;
+}
+
+void PublishSettings(const char* message = "") {
+    using Json = nlohmann::json;
+    Json items = Json::array({
+        {{"type", "text"}, {"text", "Текущий порт: " + std::to_string(gActivePort)}},
+        {{"type", "number"}, {"id", "port"}, {"label", "Порт"}, {"value", gConfiguredPort}},
+        {{"type", "button"}, {"id", "apply"}, {"label", "Применить"}, {"style", "primary"}}
+    });
+    if (*message) items.push_back({{"type", "note"}, {"text", message}});
+    else if (gConfiguredPort != gActivePort)
+        items.push_back({{"type", "note"}, {"text", "Новый порт вступит в силу после выключения и повторного включения модуля."}});
+    const auto panel = Json{{"id", "settings"}, {"items", std::move(items)}}.dump();
+    gHost->show_settings_panel(panel.c_str());
+}
+
+void McpPanelEvent(const char* text) {
+    if (!HasEmbeddedSettings() || !text) return;
+    const auto event = nlohmann::json::parse(text, nullptr, false);
+    if (!event.is_object() || !event.contains("panel") || event["panel"] != "settings" ||
+        !event.contains("id") || event["id"] != "apply") return;
+    const auto values = event.find("values");
+    if (values == event.end() || !values->is_object()) return;
+    const auto input = values->find("port");
+    if (input == values->end() || !input->is_number()) {
+        PublishSettings("Укажите целый порт от 1 до 65535.");
+        return;
+    }
+    const double number = input->get<double>();
+    if (!std::isfinite(number) || number < 1 || number > 65535 || std::trunc(number) != number) {
+        PublishSettings("Укажите целый порт от 1 до 65535.");
+        return;
+    }
+    const auto port = static_cast<std::uint16_t>(number);
+    if (!bzmcp::SavePort(bzmcp::ConnectionFile(Utf8Path(gHost->config_dir())), port)) {
+        PublishSettings("Не удалось сохранить порт.");
+        return;
+    }
+    gConfiguredPort = port;
+    PublishSettings(gConfiguredPort == gActivePort ? "Порт сохранён." : "");
+}
+
 int32_t McpInit(const BzHostApi* host) {
     if (!host || host->abi_version != BZ_MODULE_ABI_VERSION || !BZ_HAS(host, execute) || !BZ_HAS(host, config_dir))
         return BZ_EFAIL;   // a host before 0.3: no commands to offer
@@ -165,6 +213,8 @@ int32_t McpInit(const BzHostApi* host) {
         return BZ_EFAIL;
     }
     Log(BZ_LOG_INFO, "MCP-сервер слушает " + connection->Url());
+    gActivePort = gConfiguredPort = connection->port;
+    if (HasEmbeddedSettings()) PublishSettings();
     return BZ_OK;
 }
 
@@ -179,7 +229,7 @@ void McpMainTick() {
     if (gServer) gServer->RunJobs();
 }
 
-const BzModuleApi kApi = {BZ_MODULE_ABI_VERSION, sizeof(BzModuleApi), &McpInit, &McpShutdown, &McpMainTick};
+const BzModuleApi kApi = {BZ_MODULE_ABI_VERSION, sizeof(BzModuleApi), &McpInit, &McpShutdown, &McpMainTick, nullptr, &McpPanelEvent};
 
 } // namespace
 
